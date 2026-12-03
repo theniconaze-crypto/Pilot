@@ -2695,6 +2695,7 @@ function openExportEventsModal(){
           <label class="kpi-export-item"><input type="checkbox" id="x_desc" checked><span class="nm">Descriptions</span></label>
           <label class="kpi-export-item"><input type="checkbox" id="x_comments" checked><span class="nm">Commentaires</span></label>
           <label class="kpi-export-item"><input type="checkbox" id="x_docs" checked><span class="nm">Documents joints</span></label>
+          <label class="kpi-export-item"><input type="checkbox" id="x_photos" checked><span class="nm">Photos des événements (vignettes)</span></label>
           ${q?`<label class="kpi-export-item"><input type="checkbox" id="x_search" checked><span class="nm">Appliquer la recherche en cours</span><span class="vl">« ${escapeHtml(eventFilters.search.trim().slice(0,22))} »</span></label>`:''}
         </div>
       </div>
@@ -2724,7 +2725,7 @@ function openExportEventsModal(){
   }));
   refreshCount();
 
-  $('btnDoExportEvents').addEventListener('click', ()=>{
+  $('btnDoExportEvents').addEventListener('click', async ()=>{
     const s = $('x_start').value, e = $('x_end').value;
     if(s && e && e < s){ showToast('Période invalide'); return; }
     const list = collect();
@@ -2732,15 +2733,43 @@ function openExportEventsModal(){
     const opts = {
       scopeName, order,
       timeline: $('x_timeline').checked, desc: $('x_desc').checked,
-      comments: $('x_comments').checked, docs: $('x_docs').checked
+      comments: $('x_comments').checked, docs: $('x_docs').checked,
+      photos: $('x_photos').checked
     };
     closeModal();
-    try{ generateEventsPdf(list, opts); showToast('Journal des événements généré'); }
+    if(opts.photos) showToast('Préparation des photos…');
+    try{ await generateEventsPdf(list, opts); showToast('Journal des événements généré'); }
     catch(err){ console.error(err); showToast('Erreur lors de la génération du PDF', 4000); }
   });
 }
 
-function generateEventsPdf(evs, o){
+/* ---- Photos d'événements pour le PDF : détection + chargement + réduction (JPEG ~1000 px max) ---- */
+function isPhotoDoc(d){
+  if(!d || d.kind==='link') return false;
+  return /^image\/(jpe?g|png|webp|gif|bmp)/i.test(d.mime||'') || /\.(jpe?g|png|webp|gif|bmp)$/i.test(d.name||'');
+}
+async function loadPhotoForPdf(d){
+  try{
+    let blob = null;
+    if(d.kind==='local') blob = await LocalFiles.get(d.id);
+    else if(d.url){ const r = await fetch(d.url); if(r.ok) blob = await r.blob(); }
+    if(!blob) return null;
+    const url = URL.createObjectURL(blob);
+    let img;
+    try{
+      img = await new Promise((res,rej)=>{ const i = new Image(); i.onload=()=>res(i); i.onerror=()=>rej(new Error('image illisible')); i.src=url; });
+    } finally { URL.revokeObjectURL(url); }
+    const MAXPX = 1000, k = Math.min(1, MAXPX/Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth*k)), h = Math.max(1, Math.round(img.naturalHeight*k));
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0,0,w,h);
+    ctx.drawImage(img, 0, 0, w, h);
+    return { data: cv.toDataURL('image/jpeg', 0.82), w, h };
+  }catch(e){ console.warn('Photo ignorée dans le PDF :', d && d.name, e); return null; }
+}
+
+async function generateEventsPdf(evs, o){
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({unit:'pt', format:'a4'});
   const PW = doc.internal.pageSize.getWidth(), PH = doc.internal.pageSize.getHeight();
@@ -2764,6 +2793,17 @@ function generateEventsPdf(evs, o){
   const docsByEv = new Map();
   state.docs.forEach(d=>{ if(d.eventId && idSet.has(d.eventId)){ if(!docsByEv.has(d.eventId)) docsByEv.set(d.eventId,[]); docsByEv.get(d.eventId).push(d); } });
   const nDocs = [...docsByEv.values()].reduce((s,a)=>s+a.length,0);
+  /* photos : chargées et réduites en amont (async), puis placées en vignettes dans chaque événement */
+  const photosByEv = new Map();
+  if(o.photos){
+    for(const [evId, arr] of docsByEv){
+      for(const d of arr){
+        if(!isPhotoDoc(d)) continue;
+        const img = await loadPhotoForPdf(d);
+        if(img){ if(!photosByEv.has(evId)) photosByEv.set(evId, []); photosByEv.get(evId).push({d, img}); }
+      }
+    }
+  }
   const nCom = chrono.reduce((s,e)=>s+e.comments.length,0);
 
   const fit = (txt,w,size,style)=>{
@@ -3056,8 +3096,34 @@ function generateEventsPdf(evs, o){
       });
     }
 
-    /* documents joints */
-    const ds = (o.docs && docsByEv.get(e.id)) || [];
+    /* photos : vignettes en grille 3 colonnes, hauteur plafonnée, légende discrète */
+    const phs = photosByEv.get(e.id) || [];
+    if(phs.length){
+      const COLS = 3, GAP = 8, CELLH = 96, CAPH = 11;
+      const cellW = (cw - GAP*(COLS-1)) / COLS;
+      need(14 + CELLH + CAPH + 6);
+      y += 2;
+      writeLines(['PHOTOS ('+phs.length+')'], cx, 7.2, 12, [110,120,135], 'bold');
+      for(let i=0;i<phs.length;i+=COLS){
+        need(CELLH + CAPH + 6);
+        phs.slice(i,i+COLS).forEach((p,j)=>{
+          const x0 = cx + j*(cellW+GAP);
+          doc.setFillColor(244,246,249); doc.setDrawColor(222,227,234); doc.setLineWidth(0.5);
+          doc.rect(x0, y, cellW, CELLH, 'FD');
+          const k = Math.min((cellW-6)/p.img.w, (CELLH-6)/p.img.h);
+          const iw = p.img.w*k, ih = p.img.h*k;
+          doc.addImage(p.img.data, 'JPEG', x0+(cellW-iw)/2, y+(CELLH-ih)/2, iw, ih, undefined, 'FAST');
+          doc.setFont('helvetica','normal'); doc.setFontSize(7); doc.setTextColor(130,138,150);
+          doc.text(fit(p.d.name.replace(/\.[a-z0-9]{2,5}$/i,''), cellW, 7), x0, y+CELLH+8);
+        });
+        y += CELLH + CAPH + 5;
+      }
+      y += 2;
+    }
+
+    /* documents joints (les photos déjà affichées en vignettes ne sont pas répétées) */
+    const shownPhotos = new Set(phs.map(p=>p.d.id));
+    const ds = (o.docs && (docsByEv.get(e.id)||[]).filter(d=>!shownPhotos.has(d.id))) || [];
     if(ds.length){
       need(14 + 12);
       y += 2;
