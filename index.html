@@ -2335,6 +2335,8 @@ const EVENT_TYPES = {
   'Modification':'#f5a524', 'Incident':'#f0555c', 'Livraison':'#5ec8f8', 'Test':'#e19bff', 'Autre':'#8a94a6'
 };
 let eventFilters = {search:'', type:'all'};
+let evSelectMode = false;
+const evSelected = new Set();
 function eventColor(t){ return EVENT_TYPES[t] || EVENT_TYPES['Autre']; }
 function sortEvents(list){
   return list.slice().sort((a,b)=> String(b.date).localeCompare(String(a.date)) || String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
@@ -2355,11 +2357,15 @@ function normalizeEvents(a){
 }
 
 function renderEventsTab(){
-  setTopbar('Événements','Historique daté : faits marquants, décisions, réunions, incidents…', canEdit() ? `
+  setTopbar('Événements','Historique daté : faits marquants, décisions, réunions, incidents…', `
+    <button class="btn btn-outline btn-sm" id="btnExportEvents">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+      Exporter en PDF
+    </button>` + (canEdit() ? `
     <button class="btn btn-primary btn-sm" id="btnNewEvent">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
       Nouvel événement
-    </button>` : '');
+    </button>` : ''));
   document.getElementById('contentPad').innerHTML = `
     ${renderProjectBanner()}
     <div class="panel">
@@ -2369,7 +2375,14 @@ function renderEventsTab(){
           <option value="all">Tous les types</option>
           ${Object.keys(EVENT_TYPES).map(t=>`<option value="${t}">${t}</option>`).join('')}
         </select>
+        ${canEdit()?`<button class="btn btn-outline btn-sm" id="btnEvSelect">${evSelectMode?'Terminer la sélection':'Sélectionner'}</button>`:''}
         <span class="hint" id="evCount" style="margin-left:auto"></span>
+      </div>
+      <div id="evBulkBar" class="${evSelectMode?'':'hidden'}" style="display:${evSelectMode?'flex':'none'};align-items:center;gap:10px;flex-wrap:wrap;padding:10px 18px;border-top:1px solid var(--border);border-bottom:1px solid var(--border);background:var(--bg-panel-2)">
+        <button class="btn btn-outline btn-sm" id="btnEvAll">Tout sélectionner</button>
+        <button class="btn btn-outline btn-sm" id="btnEvNone">Désélectionner</button>
+        <span class="hint" id="evSelCount"></span>
+        <button class="btn btn-primary btn-sm" id="btnEvMove" style="margin-left:auto">Déplacer vers un projet…</button>
       </div>
       <div style="padding:0 18px 18px" id="evResults"></div>
     </div>`;
@@ -2379,7 +2392,62 @@ function renderEventsTab(){
   document.getElementById('evSearch').addEventListener('input', e=>{ eventFilters.search = e.target.value; fillEventsResults(); });
   const nb = document.getElementById('btnNewEvent');
   if(nb) nb.addEventListener('click', ()=> openEventModal());
+  const sb = document.getElementById('btnEvSelect');
+  if(sb) sb.addEventListener('click', ()=>{ evSelectMode = !evSelectMode; evSelected.clear(); renderEventsTab(); });
+  const ba = document.getElementById('btnEvAll');
+  if(ba) ba.addEventListener('click', ()=>{ visibleEventsList().forEach(e=>evSelected.add(e.id)); fillEventsResults(); });
+  const bn = document.getElementById('btnEvNone');
+  if(bn) bn.addEventListener('click', ()=>{ evSelected.clear(); fillEventsResults(); });
+  const bm = document.getElementById('btnEvMove');
+  if(bm) bm.addEventListener('click', openMoveEventsModal);
+  const xb = document.getElementById('btnExportEvents');
+  if(xb) xb.addEventListener('click', openExportEventsModal);
   fillEventsResults();
+}
+
+function visibleEventsList(){
+  const sel = state.ui.selectedProject;
+  let evs = state.events.filter(e=> sel==='all' || e.projectId===sel);
+  if(eventFilters.type!=='all') evs = evs.filter(e=>e.type===eventFilters.type);
+  const q = eventFilters.search.trim().toLowerCase();
+  if(q) evs = evs.filter(e=>eventMatchesSearch(e,q));
+  return evs;
+}
+
+function openMoveEventsModal(){
+  if(!canEdit()) return;
+  const ids = [...evSelected].filter(id=>state.events.some(e=>e.id===id));
+  if(!ids.length){ showToast('Sélectionnez au moins un événement'); return; }
+  const phaseOpts = pid => `<option value="">Aucune phase</option>` + state.phases.filter(ph=>ph.projectId===pid).map(ph=>`<option value="${ph.id}">${escapeHtml(ph.name)}</option>`).join('');
+  const sel = state.ui.selectedProject;
+  const firstP = (sel!=='all' ? state.projects.find(p=>p.id!==sel) : null) || state.projects[0];
+  openModal(`
+  <div class="modal">
+    <div class="modal-head"><h3>Déplacer ${ids.length} événement${ids.length>1?'s':''}</h3><button class="modal-close">✕</button></div>
+    <div class="modal-body">
+      <div class="field full"><label>Projet de destination</label>
+        <select id="mv_project">${state.projects.map(pr=>`<option value="${pr.id}" ${pr.id===firstP.id?'selected':''}>${escapeHtml(pr.name)}</option>`).join('')}</select></div>
+      <div class="field full" style="margin-top:14px"><label>Phase liée (facultatif)</label>
+        <select id="mv_phase">${phaseOpts(firstP.id)}</select></div>
+      <p class="hint" style="margin-top:12px">Les commentaires et les documents attachés suivent les événements. La phase liée précédemment est retirée (elle appartient à l'ancien projet) ; vous pouvez en choisir une du nouveau projet ci-dessus.</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-outline modal-close">Annuler</button>
+      <button class="btn btn-primary" id="btnDoMove">Déplacer</button>
+    </div>
+  </div>`);
+  document.getElementById('mv_project').addEventListener('change', e=>{ document.getElementById('mv_phase').innerHTML = phaseOpts(e.target.value); });
+  document.getElementById('btnDoMove').addEventListener('click', ()=>{
+    if(!canEdit()) return;
+    const pid = document.getElementById('mv_project').value;
+    const phid = document.getElementById('mv_phase').value || null;
+    const set = new Set(ids);
+    state.events.forEach(e=>{ if(set.has(e.id)){ e.projectId = pid; e.phaseId = phid; } });
+    state.docs.forEach(d=>{ if(d.eventId && set.has(d.eventId)) d.projectId = pid; });
+    evSelected.clear(); evSelectMode = false;
+    persist(); closeModal(); renderAll();
+    showToast(`${ids.length} événement${ids.length>1?'s déplacés':' déplacé'} vers « ${projectById(pid).name} »`);
+  });
 }
 
 function fillEventsResults(){
@@ -2426,6 +2494,7 @@ function fillEventsResults(){
       if(e.comments.length) meta.push(`<span>💬 ${e.comments.length}</span>`);
       if(nDocs) meta.push(`<span>📎 ${nDocs}</span>`);
       return `<div class="ev-item" style="--ec:${col}" data-openev="${e.id}">
+        ${evSelectMode?`<input type="checkbox" data-evsel="${e.id}" ${evSelected.has(e.id)?'checked':''} style="width:16px;height:16px;margin-top:6px;accent-color:var(--accent);flex:none">`:''}
         <div class="ev-date"><div class="d">${String(d.getDate()).padStart(2,'0')}</div><div class="m">${d.toLocaleDateString('fr-FR',{month:'short',year:'numeric'})}</div></div>
         <div class="ev-body">
           <div class="ev-head"><span class="ev-title">${escapeHtml(e.title)}</span><span class="ev-type" style="background:${col}24;color:${col}">${escapeHtml(e.type)}</span></div>
@@ -2434,7 +2503,15 @@ function fillEventsResults(){
         </div>
       </div>`;
     }).join('')}</div>`).join('');
-  box.querySelectorAll('[data-openev]').forEach(el=>el.addEventListener('click', ()=> openEventModal(el.dataset.openev)));
+  const updSel = ()=>{ const c = document.getElementById('evSelCount'); if(c) c.textContent = `${evSelected.size} sélectionné${evSelected.size>1?'s':''}`; };
+  box.querySelectorAll('[data-openev]').forEach(el=>el.addEventListener('click', (ev)=>{
+    if(!evSelectMode){ openEventModal(el.dataset.openev); return; }
+    const id = el.dataset.openev;
+    if(evSelected.has(id)) evSelected.delete(id); else evSelected.add(id);
+    const cb = el.querySelector('[data-evsel]'); if(cb) cb.checked = evSelected.has(id);
+    updSel();
+  }));
+  updSel();
 }
 
 function openEventModal(eventId){
@@ -2562,6 +2639,453 @@ function openEventModal(eventId){
     persist(); closeModal(); renderAll();
     showToast(editing ? 'Événement mis à jour' : 'Événement créé');
   });
+}
+
+/* ---------------------------- EXPORT JOURNAL D'ÉVÉNEMENTS (PDF) ---------------------------- */
+function hexToRgb(h){ const n=parseInt(String(h).replace('#',''),16); return [(n>>16)&255,(n>>8)&255,n&255]; }
+/* pdfSafeText + retrait des emojis / caractères hors WinAnsi courants (œ, puces…) pour éviter les "?" dans le PDF */
+function pdfTxt(s){
+  return pdfSafeText(String(s==null?'':s)
+    .replace(/\r\n?/g,'\n')
+    .replace(/[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u200D]/gu,'')
+    .replace(/œ/g,'oe').replace(/Œ/g,'OE')
+    .replace(/[•▪●■]/g,'-'));
+}
+function eventMatchesSearch(e, q){
+  const pr = projectById(e.projectId), ph = e.phaseId ? phaseById(e.phaseId) : null;
+  return [e.title, e.description, e.responsible, e.type, pr&&pr.name, ph&&ph.name, ...e.comments.map(c=>c.text)]
+    .some(v=>String(v||'').toLowerCase().includes(q));
+}
+
+function openExportEventsModal(){
+  const sel = state.ui.selectedProject;
+  const scopeEvents = state.events.filter(e=> sel==='all' || e.projectId===sel);
+  if(!scopeEvents.length){ showToast('Aucun événement à exporter'); return; }
+  const scopeName = sel==='all' ? 'Tous les projets' : projectById(sel).name;
+  const dates = scopeEvents.map(e=>e.date).sort();
+  const types = Object.keys(EVENT_TYPES).filter(t=>scopeEvents.some(e=>e.type===t));
+  const q = eventFilters.search.trim().toLowerCase();
+
+  openModal(`
+  <div class="modal">
+    <div class="modal-head"><h3>Exporter le journal d'événements</h3><button class="modal-close">✕</button></div>
+    <div class="modal-body">
+      <div class="field full"><label>Périmètre</label><input value="${escapeHtml(scopeName)}" disabled></div>
+      <div class="range-row" style="margin-top:14px">
+        <div class="field"><label>Du</label><input type="date" id="x_start" value="${dates[0]}"></div>
+        <div class="field"><label>Au</label><input type="date" id="x_end" value="${dates[dates.length-1]}"></div>
+      </div>
+      <div class="field full" style="margin-top:14px">
+        <label>Types d'événements</label>
+        <div class="kpi-export-list" style="max-height:190px">
+          ${types.map(t=>`<label class="kpi-export-item"><input type="checkbox" data-xtype="${escapeHtml(t)}" ${(eventFilters.type==='all'||eventFilters.type===t)?'checked':''}><span class="legend-dot" style="background:${eventColor(t)}"></span><span class="nm">${escapeHtml(t)}</span><span class="vl">${scopeEvents.filter(e=>e.type===t).length}</span></label>`).join('')}
+        </div>
+      </div>
+      <div class="field full" style="margin-top:14px">
+        <label>Ordre de la liste détaillée</label>
+        <div class="seg" style="width:fit-content">
+          <button type="button" data-xo="asc" class="active">Chronologique</button>
+          <button type="button" data-xo="desc">Plus récent d'abord</button>
+        </div>
+      </div>
+      <div class="field full" style="margin-top:14px">
+        <label>Contenu du PDF</label>
+        <div class="kpi-export-list" style="max-height:none">
+          <label class="kpi-export-item"><input type="checkbox" id="x_timeline" checked><span class="nm">Frise chronologique visuelle</span></label>
+          <label class="kpi-export-item"><input type="checkbox" id="x_desc" checked><span class="nm">Descriptions</span></label>
+          <label class="kpi-export-item"><input type="checkbox" id="x_comments" checked><span class="nm">Commentaires</span></label>
+          <label class="kpi-export-item"><input type="checkbox" id="x_docs" checked><span class="nm">Documents joints</span></label>
+          ${q?`<label class="kpi-export-item"><input type="checkbox" id="x_search" checked><span class="nm">Appliquer la recherche en cours</span><span class="vl">« ${escapeHtml(eventFilters.search.trim().slice(0,22))} »</span></label>`:''}
+        </div>
+      </div>
+      <p class="hint" id="xCount" style="margin-top:12px"></p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-outline modal-close">Annuler</button>
+      <button class="btn btn-primary" id="btnDoExportEvents">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+        Générer le PDF
+      </button>
+    </div>
+  </div>`);
+
+  const $ = (id)=>document.getElementById(id);
+  let order = 'asc';
+  const collect = ()=>{
+    const s = $('x_start').value, e = $('x_end').value;
+    const ts = new Set([...document.querySelectorAll('[data-xtype]')].filter(c=>c.checked).map(c=>c.dataset.xtype));
+    const useSearch = !!$('x_search') && $('x_search').checked;
+    return scopeEvents.filter(ev=> (!s || ev.date>=s) && (!e || ev.date<=e) && ts.has(ev.type) && (!useSearch || eventMatchesSearch(ev,q)));
+  };
+  const refreshCount = ()=>{ const n = collect().length; $('xCount').textContent = `${n} événement${n>1?'s':''} inclus dans le PDF`; };
+  document.querySelectorAll('[data-xtype],#x_start,#x_end,#x_search').forEach(el=>el.addEventListener('change', refreshCount));
+  document.querySelectorAll('[data-xo]').forEach(b=>b.addEventListener('click', ()=>{
+    document.querySelectorAll('[data-xo]').forEach(x=>x.classList.remove('active')); b.classList.add('active'); order = b.dataset.xo;
+  }));
+  refreshCount();
+
+  $('btnDoExportEvents').addEventListener('click', ()=>{
+    const s = $('x_start').value, e = $('x_end').value;
+    if(s && e && e < s){ showToast('Période invalide'); return; }
+    const list = collect();
+    if(!list.length){ showToast('Aucun événement ne correspond à ces critères'); return; }
+    const opts = {
+      scopeName, order,
+      timeline: $('x_timeline').checked, desc: $('x_desc').checked,
+      comments: $('x_comments').checked, docs: $('x_docs').checked
+    };
+    closeModal();
+    try{ generateEventsPdf(list, opts); showToast('Journal des événements généré'); }
+    catch(err){ console.error(err); showToast('Erreur lors de la génération du PDF', 4000); }
+  });
+}
+
+function generateEventsPdf(evs, o){
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({unit:'pt', format:'a4'});
+  const PW = doc.internal.pageSize.getWidth(), PH = doc.internal.pageSize.getHeight();
+  const M = 40, CW = PW - 2*M, TOP = 56, BOT = PH - 46;
+  const DAY = 86400000;
+  const showProj = state.ui.selectedProject==='all';
+  const scopeName = o.scopeName;
+  const who = currentUser ? (currentUser.displayName || currentUser.username || '') : '';
+  const generated = new Date().toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric'});
+  const cap = s => s.charAt(0).toUpperCase()+s.slice(1);
+  const rgbOf = t => hexToRgb(eventColor(t));
+  const darker = c => c.map(v=>Math.round(v*0.68));
+  const tint = (c,a) => c.map(v=>Math.round(255-(255-v)*a));
+
+  /* numérotation toujours chronologique (n°1 = le plus ancien), quel que soit l'ordre d'affichage */
+  const chrono = evs.slice().sort((a,b)=> String(a.date).localeCompare(String(b.date)) || String(a.createdAt||'').localeCompare(String(b.createdAt||'')));
+  const num = new Map(chrono.map((e,i)=>[e.id,i+1]));
+  const list = o.order==='desc' ? chrono.slice().reverse() : chrono;
+  const first = chrono[0].date, last = chrono[chrono.length-1].date;
+  const idSet = new Set(chrono.map(e=>e.id));
+  const docsByEv = new Map();
+  state.docs.forEach(d=>{ if(d.eventId && idSet.has(d.eventId)){ if(!docsByEv.has(d.eventId)) docsByEv.set(d.eventId,[]); docsByEv.get(d.eventId).push(d); } });
+  const nDocs = [...docsByEv.values()].reduce((s,a)=>s+a.length,0);
+  const nCom = chrono.reduce((s,e)=>s+e.comments.length,0);
+
+  const fit = (txt,w,size,style)=>{
+    doc.setFont('helvetica',style||'normal'); doc.setFontSize(size);
+    let s = pdfTxt(txt).replace(/\n/g,' ');
+    if(doc.getTextWidth(s)<=w) return s;
+    while(s.length>1 && doc.getTextWidth(s+'...')>w) s = s.slice(0,-1);
+    return s.trimEnd()+'...';
+  };
+
+  /* ---- état de pagination ---- */
+  let y = 0, spineOn = false, lastSpine = 0, barState = null, cont = null;
+  const SPX = M + 10;
+  const spineTo = yy => {
+    if(!spineOn || yy<=lastSpine) return;
+    doc.setDrawColor(208,214,223); doc.setLineWidth(1.4); doc.line(SPX,lastSpine,SPX,yy); lastSpine = yy;
+  };
+  const drawBar = yEnd => {
+    if(barState && yEnd>barState.from){ doc.setFillColor(barState.rgb[0],barState.rgb[1],barState.rgb[2]); doc.rect(barState.x,barState.from,2,yEnd-barState.from,'F'); }
+  };
+  const pageHeader = ()=>{
+    const left = fit("Journal d'événements — "+scopeName, CW-150, 8);
+    doc.setFont('helvetica','normal'); doc.setFontSize(8); doc.setTextColor(140,148,160);
+    doc.text(left, M, 30);
+    doc.text(pdfTxt(`${fmtHuman(first)} - ${fmtHuman(last)}`), PW-M, 30, {align:'right'});
+    doc.setDrawColor(225,229,235); doc.setLineWidth(0.6); doc.line(M,38,PW-M,38);
+  };
+  const newPage = ()=>{
+    spineTo(y); drawBar(y);
+    doc.addPage(); pageHeader(); y = TOP; lastSpine = y;
+    if(barState) barState.from = y;
+    if(cont){
+      const t = fit(`Suite - n° ${cont.n} : ${cont.title}`, CW-30, 7.5, 'italic');
+      doc.setFont('helvetica','italic'); doc.setFontSize(7.5); doc.setTextColor(140,148,160);
+      doc.text(t, M+30, y+7); y += 16;
+    }
+  };
+  const need = h => { if(y+h > BOT) newPage(); };
+  const writeLines = (lines, x, size, lh, rgb, style)=>{
+    lines.forEach(l=>{
+      need(lh);
+      doc.setFont('helvetica',style||'normal'); doc.setFontSize(size); doc.setTextColor(rgb[0],rgb[1],rgb[2]);
+      doc.text(l, x, y+size); y += lh;
+    });
+  };
+  const sectionTitle = (txt)=>{
+    need(40);
+    doc.setFont('helvetica','bold'); doc.setFontSize(12.5); doc.setTextColor(30,38,48);
+    doc.text(pdfTxt(txt), M, y+10);
+    doc.setDrawColor(30,38,48); doc.setLineWidth(1); doc.line(M,y+16,M+28,y+16);
+    y += 30;
+  };
+
+  /* ================= PAGE 1 : bandeau + synthèse ================= */
+  doc.setFillColor(18,22,29); doc.rect(0,0,PW,96,'F');
+  doc.setTextColor(255,255,255); doc.setFont('helvetica','bold'); doc.setFontSize(22);
+  doc.text("Journal d'événements", M, 40);
+  doc.setFont('helvetica','normal'); doc.setFontSize(11); doc.setTextColor(200,208,220);
+  doc.text(fit(scopeName, CW, 11), M, 60);
+  doc.setFont('helvetica','normal'); doc.setFontSize(9); doc.setTextColor(150,162,180);
+  doc.text(pdfTxt(`Période : ${fmtHuman(first)} - ${fmtHuman(last)}   ·   Généré le ${generated}${who?' par '+who:''}`), M, 78);
+  y = 116;
+
+  const cardW = (CW-30)/4, cardH = 50;
+  const spanDays = daysBetween(first,last)+1;
+  const cards = [['ÉVÉNEMENTS', String(chrono.length)], ['DURÉE COUVERTE', spanDays+(spanDays>1?' jours':' jour')], ['COMMENTAIRES', String(nCom)], ['DOCUMENTS JOINTS', String(nDocs)]];
+  cards.forEach((c,i)=>{
+    const x = M + i*(cardW+10);
+    doc.setDrawColor(225,229,235); doc.setFillColor(250,251,252); doc.roundedRect(x,y,cardW,cardH,6,6,'FD');
+    doc.setFont('helvetica','bold'); doc.setFontSize(7.5); doc.setTextColor(120,130,145); doc.text(pdfTxt(c[0]), x+12, y+17);
+    doc.setFontSize(17); doc.setTextColor(30,38,48); doc.text(pdfTxt(c[1]), x+12, y+39);
+  });
+  y += cardH + 18;
+
+  /* répartition par type : barre empilée + légende */
+  const counts = Object.keys(EVENT_TYPES).map(t=>[t, chrono.filter(e=>e.type===t).length]).filter(a=>a[1]>0);
+  let bx = M;
+  counts.forEach(([t,n])=>{
+    const w = CW*n/chrono.length; const c = rgbOf(t);
+    doc.setFillColor(c[0],c[1],c[2]); doc.rect(bx,y,w,7,'F'); bx += w;
+  });
+  y += 7 + 12;
+  let lx = M;
+  doc.setFont('helvetica','normal'); doc.setFontSize(8);
+  counts.forEach(([t,n])=>{
+    const label = pdfTxt(`${t} (${n})`);
+    const w = doc.getTextWidth(label) + 22;
+    if(lx + w > M+CW){ lx = M; y += 13; }
+    const c = rgbOf(t);
+    doc.setFillColor(c[0],c[1],c[2]); doc.circle(lx+3.5, y-2.5, 3.2, 'F');
+    doc.setTextColor(70,78,92); doc.text(label, lx+11, y);
+    lx += w;
+  });
+  y += 24;
+
+  /* ================= FRISE VISUELLE ================= */
+  if(o.timeline){
+    const mid = (parseDate(first).getTime() + parseDate(last).getTime())/2;
+    const span = Math.max(parseDate(last).getTime() - parseDate(first).getTime(), 8*DAY);
+    const pad = Math.max(2.5*DAY, span*0.04);
+    const T0 = mid - span/2 - pad, T1 = mid + span/2 + pad;
+    const X0 = M + 12, XW = CW - 24;
+    const xOf = t => X0 + (t-T0)/(T1-T0)*XW;
+    const R = 7, LH = 17, MAXL = 11;
+
+    /* affectation des repères en "couloirs" pour éviter les chevauchements */
+    const laneLast = [];
+    const pts = chrono.map(e=>{
+      const x = xOf(parseDate(e.date).getTime());
+      let l = 0;
+      while(l < laneLast.length && x - laneLast[l] < 2*R+1.5) l++;
+      if(l >= MAXL) l = laneLast.indexOf(Math.min.apply(null, laneLast));
+      else if(l === laneLast.length) laneLast.push(-1e9);
+      laneLast[l] = x;
+      return {e, x, l};
+    });
+    const nL = laneLast.length;
+    const friseH = 18 + nL*LH + 12 + 30;
+    need(friseH + 22);
+    sectionTitle('Frise chronologique');
+    const areaTop = y;
+    const axisY = areaTop + nL*LH + 12;
+
+    /* graduations */
+    const ticks = [];
+    const spanD = (T1-T0)/DAY;
+    const mShort = d => d.toLocaleDateString('fr-FR',{month:'short'});
+    if(spanD <= 14){
+      const d = new Date(T0); d.setHours(0,0,0,0); d.setDate(d.getDate()+1);
+      let k = 0;
+      while(d.getTime() <= T1){ ticks.push({t:d.getTime(), label: String(d.getDate()) + ((k===0||d.getDate()===1)?' '+mShort(d):'')}); d.setDate(d.getDate()+1); k++; }
+    } else if(spanD <= 75){
+      const d = new Date(T0); d.setHours(0,0,0,0);
+      while(d.getDay()!==1 || d.getTime()<T0) d.setDate(d.getDate()+1);
+      while(d.getTime() <= T1){ ticks.push({t:d.getTime(), label: d.getDate()+' '+mShort(d)}); d.setDate(d.getDate()+7); }
+    } else {
+      const months = spanD/30.4;
+      const step = months<=13 ? 1 : months<=30 ? 3 : months<=60 ? 6 : 12;
+      const d = new Date(T0); d.setHours(0,0,0,0);
+      d.setDate(1); if(d.getTime() < T0) d.setMonth(d.getMonth()+1);
+      while(d.getTime() <= T1){
+        const m = d.getMonth();
+        const ok = step===1 || (step===12 ? m===0 : m % step === 0);
+        if(ok) ticks.push({t:d.getTime(), label: step===12 ? String(d.getFullYear()) : mShort(d)+' '+String(d.getFullYear()).slice(2)});
+        d.setMonth(d.getMonth()+1);
+      }
+    }
+    doc.setLineWidth(0.5);
+    ticks.forEach(tk=>{
+      const x = xOf(tk.t);
+      doc.setDrawColor(234,237,242); doc.line(x, areaTop-2, x, axisY);
+      doc.setDrawColor(170,178,190); doc.line(x, axisY, x, axisY+3);
+      doc.setFont('helvetica','normal'); doc.setFontSize(6.8); doc.setTextColor(125,134,148);
+      doc.text(pdfTxt(tk.label), x, axisY+12, {align:'center'});
+    });
+    /* axe */
+    doc.setDrawColor(170,178,190); doc.setLineWidth(1.6); doc.line(X0-6, axisY, X0+XW+6, axisY);
+    /* aujourd'hui */
+    const now = new Date(); now.setHours(0,0,0,0);
+    if(now.getTime()>=T0 && now.getTime()<=T1){
+      const x = xOf(now.getTime());
+      doc.setDrawColor(240,85,92); doc.setLineWidth(0.8); doc.setLineDashPattern([2.5,2.5],0); doc.line(x, areaTop-4, x, axisY); doc.setLineDashPattern([],0);
+      doc.setFont('helvetica','bold'); doc.setFontSize(6.5); doc.setTextColor(224,60,68);
+      doc.text("Aujourd'hui", x, areaTop-6, {align:'center'});
+    }
+    /* repères */
+    pts.forEach(p=>{
+      const c = rgbOf(p.e.type), cy = axisY - 14 - p.l*LH;
+      const st = tint(c,0.55);
+      doc.setDrawColor(st[0],st[1],st[2]); doc.setLineWidth(0.9); doc.line(p.x, axisY, p.x, cy+R);
+      doc.setFillColor(c[0],c[1],c[2]); doc.circle(p.x, axisY, 2.4, 'F');
+    });
+    pts.forEach(p=>{
+      const c = rgbOf(p.e.type), cy = axisY - 14 - p.l*LH, n = num.get(p.e.id);
+      doc.setFillColor(c[0],c[1],c[2]); doc.setDrawColor(255,255,255); doc.setLineWidth(1);
+      doc.circle(p.x, cy, R, 'FD');
+      doc.setFont('helvetica','bold'); doc.setFontSize(n>99?5:n>9?6.2:7); doc.setTextColor(255,255,255);
+      doc.text(String(n), p.x, cy + (n>99?1.8:2.3), {align:'center'});
+    });
+    y = axisY + 28;
+
+    /* repères : index numéroté (si la liste reste courte) */
+    if(chrono.length <= 30){
+      const colW = (CW-16)/2, rows = Math.ceil(chrono.length/2), RH = 12.5;
+      need(rows*RH + 8);
+      chrono.forEach((e,i)=>{
+        const col = i < rows ? 0 : 1, r = col===0 ? i : i-rows;
+        const x = M + col*(colW+16), yy = y + r*RH;
+        const c = rgbOf(e.type);
+        doc.setFillColor(c[0],c[1],c[2]); doc.circle(x+5.5, yy+4.6, 5.2, 'F');
+        doc.setFont('helvetica','bold'); doc.setFontSize(5.8); doc.setTextColor(255,255,255);
+        doc.text(String(i+1), x+5.5, yy+6.6, {align:'center'});
+        doc.setFont('helvetica','normal'); doc.setFontSize(7.5); doc.setTextColor(125,134,148);
+        doc.text(pdfTxt(fmtShort(e.date)), x+14, yy+7.5);
+        doc.setTextColor(45,53,65);
+        doc.text(fit(e.title, colW-62, 7.5), x+50, yy+7.5);
+      });
+      y += rows*RH + 14;
+    }
+  }
+
+  /* ================= LISTE DÉTAILLÉE ================= */
+  if(BOT - y < 200) newPage();
+  y += 6;
+  sectionTitle('Détail des événements');
+  spineOn = true; lastSpine = y;
+  const cx = M + 30, cw = CW - 30;
+  let curMonth = null;
+
+  list.forEach(e=>{
+    const c = rgbOf(e.type), cd = darker(c), n = num.get(e.id);
+    const pr = projectById(e.projectId), ph = e.phaseId ? phaseById(e.phaseId) : null;
+    const mk = e.date.slice(0,7);
+
+    if(mk !== curMonth){
+      curMonth = mk;
+      need(80);
+      spineTo(y);
+      const cnt = list.filter(x=>x.date.slice(0,7)===mk).length;
+      doc.setFillColor(238,241,246); doc.rect(M,y,CW,19,'F');
+      doc.setFont('helvetica','bold'); doc.setFontSize(9.5); doc.setTextColor(40,48,60);
+      doc.text(pdfTxt(cap(parseDate(e.date).toLocaleDateString('fr-FR',{month:'long',year:'numeric'}))), M+10, y+13);
+      doc.setFont('helvetica','normal'); doc.setFontSize(8); doc.setTextColor(120,130,145);
+      doc.text(`${cnt} événement${cnt>1?'s':''}`, PW-M-10, y+13, {align:'right'});
+      y += 19 + 14; lastSpine = y;
+    }
+
+    /* mesures de l'en-tête (gardé d'un seul tenant) */
+    doc.setFont('helvetica','bold'); doc.setFontSize(7.5);
+    const pillText = pdfTxt(e.type), pillW = doc.getTextWidth(pillText) + 14;
+    doc.setFontSize(12);
+    const titleLines = doc.splitTextToSize(pdfTxt(e.title), cw);
+    const meta = [];
+    if(showProj && pr) meta.push('Projet : '+pr.name);
+    if(ph) meta.push('Phase : '+ph.name);
+    if(e.responsible) meta.push('Responsable : '+e.responsible);
+    doc.setFont('helvetica','normal'); doc.setFontSize(8.5);
+    const metaLines = meta.length ? doc.splitTextToSize(pdfTxt(meta.join('   ·   ')), cw) : [];
+    const created = (e.createdBy || e.createdAt) ? 'Saisi'+(e.createdBy?' par '+e.createdBy:'')+(e.createdAt && fmtDateTime(e.createdAt) ? ' le '+fmtDateTime(e.createdAt):'') : '';
+    doc.setFontSize(9.5);
+    const descLines = (o.desc && e.description) ? doc.splitTextToSize(pdfTxt(e.description), cw) : [];
+    const headerH = 16 + titleLines.length*14 + metaLines.length*11 + (created?10:0) + 4;
+    need(headerH + Math.min(descLines.length,2)*12.5 + 6);
+
+    /* ligne date + pastille de type */
+    const rowY = y;
+    const dateTxt = pdfTxt(cap(parseDate(e.date).toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long',year:'numeric'})));
+    doc.setFont('helvetica','bold'); doc.setFontSize(9); doc.setTextColor(60,68,82);
+    doc.text(dateTxt, cx, y+9);
+    const pt = tint(c,0.16);
+    doc.setFillColor(pt[0],pt[1],pt[2]); doc.roundedRect(PW-M-pillW, y-1.5, pillW, 13, 6.5, 6.5, 'F');
+    doc.setFont('helvetica','bold'); doc.setFontSize(7.5); doc.setTextColor(cd[0],cd[1],cd[2]);
+    doc.text(pillText, PW-M-pillW/2, y+7.4, {align:'center'});
+    y += 16;
+    /* titre */
+    doc.setFont('helvetica','bold'); doc.setFontSize(12); doc.setTextColor(18,22,29);
+    titleLines.forEach(l=>{ doc.text(l, cx, y+11); y += 14; });
+    /* méta */
+    doc.setFont('helvetica','normal'); doc.setFontSize(8.5); doc.setTextColor(96,106,120);
+    metaLines.forEach(l=>{ doc.text(l, cx, y+8); y += 11; });
+    if(created){ doc.setFont('helvetica','italic'); doc.setFontSize(7.5); doc.setTextColor(150,158,170); doc.text(pdfTxt(created), cx, y+7); y += 10; }
+    y += 4;
+    /* pastille numérotée sur la ligne verticale */
+    spineTo(y);
+    const dotY = rowY + 5.5;
+    doc.setFillColor(255,255,255); doc.circle(SPX, dotY, 9.5, 'F');
+    doc.setFillColor(c[0],c[1],c[2]); doc.circle(SPX, dotY, 7.5, 'F');
+    doc.setFont('helvetica','bold'); doc.setFontSize(n>99?5:n>9?6.2:7.2); doc.setTextColor(255,255,255);
+    doc.text(String(n), SPX, dotY + (n>99?1.8:2.4), {align:'center'});
+
+    cont = {n, title:e.title};
+    /* description */
+    if(descLines.length){ writeLines(descLines, cx, 9.5, 12.5, [50,58,70]); y += 4; }
+
+    /* commentaires */
+    if(o.comments && e.comments.length){
+      need(14 + 22);
+      y += 2;
+      writeLines(['COMMENTAIRES ('+e.comments.length+')'], cx, 7.2, 12, [110,120,135], 'bold');
+      const cms = e.comments.slice().sort((a,b)=>String(a.at||'').localeCompare(String(b.at||'')));
+      cms.forEach(cm=>{
+        doc.setFont('helvetica','normal'); doc.setFontSize(8.7);
+        const body = doc.splitTextToSize(pdfTxt(cm.text), cw-12);
+        need(12 + Math.min(body.length,2)*11 + 4);
+        barState = {x:cx, from:y, rgb:tint(c,0.6)};
+        const head = pdfTxt((cm.author||'Anonyme') + (cm.at && fmtDateTime(cm.at) ? '  ·  '+fmtDateTime(cm.at) : ''));
+        writeLines([head], cx+9, 7.5, 11.5, [110,120,135], 'bold');
+        writeLines(body, cx+9, 8.7, 11, [55,63,75]);
+        drawBar(y); barState = null; y += 5;
+      });
+    }
+
+    /* documents joints */
+    const ds = (o.docs && docsByEv.get(e.id)) || [];
+    if(ds.length){
+      need(14 + 12);
+      y += 2;
+      writeLines(['DOCUMENTS JOINTS ('+ds.length+')'], cx, 7.2, 12, [110,120,135], 'bold');
+      ds.forEach(d=>{
+        need(11);
+        const isLink = d.kind==='link' && d.url;
+        const txt = fit('-  '+d.name+(d.kind==='link'?'  (lien)':'  (fichier)'), cw-12, 8.5);
+        doc.setFont('helvetica','normal'); doc.setFontSize(8.5);
+        if(isLink){ doc.setTextColor(40,100,200); doc.textWithLink(txt, cx+9, y+8.5, {url:d.url}); }
+        else { doc.setTextColor(55,63,75); doc.text(txt, cx+9, y+8.5); }
+        y += 11;
+      });
+    }
+    cont = null;
+    y += 12;
+  });
+  spineTo(y-8);
+
+  /* pieds de page */
+  const pageCount = doc.internal.getNumberOfPages();
+  for(let i=1;i<=pageCount;i++){
+    doc.setPage(i);
+    doc.setFont('helvetica','normal'); doc.setFontSize(8); doc.setTextColor(160,168,180);
+    doc.text(pdfTxt(`PILOT — Journal d'événements · page ${i}/${pageCount}`), M, PH-22);
+    doc.text(pdfTxt(`Généré le ${generated}`), PW-M, PH-22, {align:'right'});
+  }
+  doc.save(`journal-evenements-${scopeName.replace(/[\\/:*?"<>|\s]+/g,'_')}-${fmtDate(new Date())}.pdf`);
 }
 
 /* ---------------------------- SAUVEGARDES ---------------------------- */
