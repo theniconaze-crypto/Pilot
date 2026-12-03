@@ -1915,6 +1915,67 @@ const LocalFiles = (function(){
     del:(id)=>tx('readwrite', s=>s.delete(id)),
   };
 })();
+/* ---- Conversion HEIC/HEIF → JPEG (photos iPhone) ---- */
+function isHeicName(n){ return /\.(heic|heif)$/i.test(n||''); }
+function isHeicFile(f){ return !!f && (/heic|heif/i.test(f.type||'') || isHeicName(f.name)); }
+function isHeicDoc(d){ return !!d && d.kind!=='link' && (/heic|heif/i.test(d.mime||'') || isHeicName(d.name)); }
+function jpgName(n){ const b = String(n||'photo').replace(/\.(heic|heif)$/i,''); return (b||'photo')+'.jpg'; }
+/* Retourne {blob, name} : un JPEG (qualité 0,9) à partir d'un fichier HEIC/HEIF. Safari le décode nativement ; sinon bibliothèque heic2any. */
+async function heicToJpeg(blob, name){
+  const decode = (b)=>new Promise((res,rej)=>{
+    const url = URL.createObjectURL(b), i = new Image();
+    i.onload = ()=>{ URL.revokeObjectURL(url); res(i); };
+    i.onerror = ()=>{ URL.revokeObjectURL(url); rej(new Error('décodage impossible')); };
+    i.src = url;
+  });
+  let out = null;
+  try{
+    const img = await decode(blob);
+    const cv = document.createElement('canvas'); cv.width = img.naturalWidth; cv.height = img.naturalHeight;
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0,0,cv.width,cv.height); ctx.drawImage(img,0,0);
+    out = await new Promise(r=>cv.toBlob(r,'image/jpeg',0.9));
+  }catch(e){ out = null; }
+  if(!out) out = await heicLibConvert(blob);
+  if(!out || !out.size) throw new Error('conversion vide');
+  return { blob: new Blob([out], {type:'image/jpeg'}), name: jpgName(name) };
+}
+/* Remplace un document HEIC déjà enregistré par sa version JPEG (le HEIC est écrasé). Retourne true si converti. */
+async function convertDocToJpeg(id){
+  const d = state.docs.find(x=>x.id===id);
+  if(!d || !isHeicDoc(d)) return false;
+  if(d.kind==='local'){
+    const blob = await LocalFiles.get(id);
+    if(!blob) throw new Error(`« ${d.name} » est absent de cet appareil${d.addedBy?` (ajouté par ${d.addedBy})`:''} : à convertir depuis l'appareil qui l'a ajouté`);
+    const r = await heicToJpeg(blob, d.name);
+    await LocalFiles.put(id, r.blob);              // écrase le HEIC
+    d.name = r.name; d.mime = 'image/jpeg'; d.size = r.blob.size;
+    return true;
+  }
+  const src = safeUrl(d.url);
+  if(!src || !window.PilotFB || !window.PilotFB.uploadFile) throw new Error('fichier distant inaccessible');
+  const resp = await fetch(src);
+  if(!resp.ok) throw new Error('téléchargement du fichier impossible');
+  const r = await heicToJpeg(await resp.blob(), d.name);
+  const dir = String(d.path||'').replace(/[^/]*$/,'');
+  const newPath = dir + uid() + '_' + safeFileName(r.name);
+  const up = await window.PilotFB.uploadFile(newPath, new File([r.blob], r.name, {type:'image/jpeg'}));
+  const oldPath = d.path;
+  d.url = up.url; d.path = newPath; d.name = r.name; d.mime = 'image/jpeg'; d.size = r.blob.size;
+  if(oldPath) window.PilotFB.deleteFile(oldPath).catch(e=>console.warn('Suppression ancien HEIC', e));
+  return true;
+}
+async function convertDocsToJpeg(ids){
+  let ok = 0, ko = 0, reason = '';
+  for(let i=0;i<ids.length;i++){
+    showToast(ids.length>1 ? `Conversion en JPEG ${i+1}/${ids.length}…` : 'Conversion en JPEG…', 120000);
+    try{ if(await convertDocToJpeg(ids[i])) ok++; else ko++; }
+    catch(e){ console.error('Conversion JPEG', e); ko++; if(!reason) reason = (e && e.message) || 'erreur inconnue'; }
+  }
+  if(ok) persist();
+  showToast(ok ? `${ok} photo${ok>1?'s':''} convertie${ok>1?'s':''} en JPEG${ko?` · ${ko} échec${ko>1?'s':''} (${reason})`:''}` : `Conversion impossible : ${reason||'erreur inconnue'}`, 8000);
+  return ok;
+}
+
 async function openLocalDoc(id){
   const d = state.docs.find(x=>x.id===id);
   try{
@@ -1939,7 +2000,7 @@ function docIconInfo(d){
   const m = /\.([a-z0-9]{1,5})$/i.exec(d.path||'') || /\.([a-z0-9]{1,5})$/i.exec(d.name||'');
   const ext = m ? m[1].toLowerCase() : '';
   const map = {pdf:'pdf', xls:'xls', xlsx:'xls', xlsm:'xls', csv:'xls', doc:'doc', docx:'doc', odt:'doc', txt:'doc', ppt:'ppt', pptx:'ppt',
-               png:'img', jpg:'img', jpeg:'img', gif:'img', webp:'img', svg:'img', dwg:'cad', dxf:'cad'};
+               png:'img', jpg:'img', jpeg:'img', heic:'img', heif:'img', gif:'img', webp:'img', svg:'img', dwg:'cad', dxf:'cad'};
   return {cls: map[ext]||'', txt: (ext||'FICHIER').slice(0,4).toUpperCase()};
 }
 function storageErrorMessage(e){
@@ -1980,6 +2041,7 @@ function docRowHtml(d, opts){
     <div class="doc-actions">
       ${d.kind==='local'?`<a class="doc-act" href="#" data-openlocal="${d.id}" title="Ouvrir">${openIco}</a>`:''}
       ${url?`<a class="doc-act" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="Ouvrir">${openIco}</a>`:''}
+      ${canEdit() && isHeicDoc(d)?`<button type="button" class="doc-act" data-convjpeg="${d.id}" title="Convertir en JPEG (remplace le fichier HEIC)" style="width:auto;padding:0 8px;font-size:11px;font-weight:700">→ JPEG</button>`:''}
       ${canEdit()?`<button type="button" class="doc-act" data-editdoc="${d.id}" title="Modifier / réassocier">${editIco}</button><button type="button" class="doc-act danger" data-deldoc="${d.id}" title="Supprimer">${delIco}</button>`:''}
     </div>
   </div>`;
@@ -2000,6 +2062,18 @@ function deleteDoc(id){
 
 function bindDocActions(root, onChange){
   root.querySelectorAll('[data-openlocal]').forEach(a=>a.addEventListener('click', (e)=>{ e.preventDefault(); openLocalDoc(a.dataset.openlocal); }));
+  root.querySelectorAll('[data-convjpeg]').forEach(b=>b.addEventListener('click', async ()=>{
+    const d = state.docs.find(x=>x.id===b.dataset.convjpeg);
+    if(!d || !confirm(`Convertir « ${d.name} » en JPEG ?\nLe fichier HEIC sera remplacé par la version JPEG.`)) return;
+    b.disabled = true;
+    if(await convertDocsToJpeg([d.id])){ if(onChange) onChange(); renderAll(); } else b.disabled = false;
+  }));
+  root.querySelectorAll('[data-convall]').forEach(b=>b.addEventListener('click', async ()=>{
+    const ids = b.dataset.convall.split(',').filter(Boolean);
+    if(!ids.length || !confirm(`Convertir ${ids.length} photo${ids.length>1?'s':''} HEIC en JPEG ?\nLes fichiers HEIC seront remplacés par les versions JPEG.`)) return;
+    b.disabled = true;
+    if(await convertDocsToJpeg(ids)){ if(onChange) onChange(); renderAll(); } else b.disabled = false;
+  }));
   root.querySelectorAll('[data-deldoc]').forEach(b=>b.addEventListener('click', ()=>{
     if(deleteDoc(b.dataset.deldoc)){ if(onChange) onChange(); renderAll(); }
   }));
@@ -2013,7 +2087,8 @@ function mountDocsSection(el, projectId, phaseId, eventId){
     el.innerHTML = `${list.length
         ? `<div class="doc-list">${list.map(d=>docRowHtml(d,{showScope:!phaseId && !eventId})).join('')}</div>`
         : `<div class="hint">Aucun document ${eventId?'pour cet événement':phaseId?'pour cette phase':'pour ce projet'}.</div>`}
-      ${canEdit()?`<button type="button" class="btn btn-outline btn-sm" data-adddoc style="margin-top:10px">＋ Ajouter un document</button>`:''}`;
+      ${canEdit()?`<button type="button" class="btn btn-outline btn-sm" data-adddoc style="margin-top:10px">＋ Ajouter un document</button>`:''}
+      ${canEdit() && list.filter(isHeicDoc).length>1?`<button type="button" class="btn btn-outline btn-sm" data-convall="${list.filter(isHeicDoc).map(d=>d.id).join(',')}" style="margin-top:10px">Convertir les ${list.filter(isHeicDoc).length} photos HEIC en JPEG</button>`:''}`;
     bindDocActions(el, render);
     const add = el.querySelector('[data-adddoc]');
     if(add) add.addEventListener('click', ()=> openDocModal({projectId, phaseId:phaseId||null, eventId:eventId||null, onDone:render}));
@@ -2131,10 +2206,18 @@ function openDocModal(opts){
         $('d_progressLabel').textContent = `Envoi ${i+1}/${files.length} — ${f.name}`;
         $('d_progressBar').style.width = '0%';
         const id = uid();
-        await LocalFiles.put(id, f);   // enregistré sur cet appareil (IndexedDB)
+        let stored = f, storedName = f.name, storedMime = f.type||(/\.pdf$/i.test(f.name)?'application/pdf':'');
+        if(isHeicFile(f)){   // photo iPhone : convertie en JPEG à l'import
+          try{
+            $('d_progressLabel').textContent = `Conversion en JPEG ${i+1}/${files.length} — ${f.name}`;
+            const r = await heicToJpeg(f, f.name);
+            stored = r.blob; storedName = r.name; storedMime = 'image/jpeg';
+          }catch(e){ console.warn('Conversion JPEG impossible, HEIC conservé', e); showToast(`« ${f.name} » conservé en HEIC : ${(e && e.message) || 'conversion impossible'}`, 6000); }
+        }
+        await LocalFiles.put(id, stored);   // enregistré sur cet appareil (IndexedDB)
         $('d_progressBar').style.width = '100%';
         if(!state) return;
-        state.docs.push({id, projectId:pid, phaseId:phid, eventId:evid, name:(files.length===1&&nameInput)?nameInput:f.name, kind:'local', url:'', path:'', size:f.size, mime:f.type||(/\.pdf$/i.test(f.name)?'application/pdf':''), addedAt:new Date().toISOString(), addedBy:who});
+        state.docs.push({id, projectId:pid, phaseId:phid, eventId:evid, name:(files.length===1&&nameInput)?nameInput:storedName, kind:'local', url:'', path:'', size:stored.size, mime:storedMime, addedAt:new Date().toISOString(), addedBy:who});
         ok++;
       }catch(e){
         console.error('Local save error', e);
@@ -2833,7 +2916,40 @@ async function openEventsPreview(list, opts){
 /* ---- Photos d'événements pour le PDF : détection + chargement + réduction (JPEG ~1000 px max) ---- */
 function isPhotoDoc(d){
   if(!d || d.kind==='link') return false;
-  return /^image\/(jpe?g|png|webp|gif|bmp)/i.test(d.mime||'') || /\.(jpe?g|png|webp|gif|bmp)$/i.test(d.name||'');
+  return /^image\/(jpe?g|png|webp|gif|bmp|heic|heif)/i.test(d.mime||'') || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(d.name||'');
+}
+const _scriptCache = {};
+/* Charge un script externe (plusieurs adresses de secours) et renvoie ce que get() expose. */
+function loadScriptOnce(key, urls, get){
+  if(get()) return Promise.resolve(get());
+  if(_scriptCache[key]) return _scriptCache[key];
+  _scriptCache[key] = (async ()=>{
+    for(const u of urls){
+      try{
+        await new Promise((res,rej)=>{ const sc = document.createElement('script'); sc.src = u; sc.onload = res; sc.onerror = ()=>{ sc.remove(); rej(new Error('chargement impossible')); }; document.head.appendChild(sc); });
+        if(get()) return get();
+      }catch(e){ console.warn('Script non chargé :', u); }
+    }
+    delete _scriptCache[key];
+    throw new Error('bibliothèque de conversion non chargée (connexion internet ?)');
+  })();
+  return _scriptCache[key];
+}
+/* Décodage HEIC par bibliothèque : heic-to (libheif récent, iPhone récents) puis heic2any en secours. */
+async function heicLibConvert(blob){
+  let loaded = false;
+  try{
+    const HT = await loadScriptOnce('heic-to', ['https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js'], ()=>window.HeicTo);
+    loaded = true;
+    return await HT({blob, type:'image/jpeg', quality:0.9});
+  }catch(e){ console.warn('heic-to :', e); }
+  try{
+    const H2 = await loadScriptOnce('heic2any', ['https://cdnjs.cloudflare.com/ajax/libs/heic2any/0.0.4/heic2any.min.js','https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js'], ()=>window.heic2any);
+    loaded = true;
+    const r = await H2({blob, toType:'image/jpeg', quality:0.9});
+    return Array.isArray(r) ? r[0] : r;
+  }catch(e){ console.warn('heic2any :', e); }
+  throw new Error(loaded ? 'ce fichier HEIC ne peut pas être décodé' : 'bibliothèque de conversion non chargée (connexion internet ?)');
 }
 async function loadPhotoForPdf(d){
   try{
@@ -2841,11 +2957,20 @@ async function loadPhotoForPdf(d){
     if(d.kind==='local') blob = await LocalFiles.get(d.id);
     else if(d.url){ const r = await fetch(d.url); if(r.ok) blob = await r.blob(); }
     if(!blob) return null;
-    const url = URL.createObjectURL(blob);
+    const decode = async (b)=>{
+      const url = URL.createObjectURL(b);
+      try{ return await new Promise((res,rej)=>{ const i = new Image(); i.onload=()=>res(i); i.onerror=()=>rej(new Error('image illisible')); i.src=url; }); }
+      finally { URL.revokeObjectURL(url); }
+    };
+    const isHeic = /heic|heif/i.test(blob.type||'') || /\.(heic|heif)$/i.test(d.name||'');
     let img;
-    try{
-      img = await new Promise((res,rej)=>{ const i = new Image(); i.onload=()=>res(i); i.onerror=()=>rej(new Error('image illisible')); i.src=url; });
-    } finally { URL.revokeObjectURL(url); }
+    try{ img = await decode(blob); }
+    catch(err){
+      if(!isHeic) throw err;
+      /* HEIC (photos iPhone) : non lisible par Chrome/Edge/Firefox → conversion en JPEG */
+      const conv = await heicToJpeg(blob, d.name);
+      img = await decode(conv.blob);
+    }
     const MAXPX = 1000, k = Math.min(1, MAXPX/Math.max(img.naturalWidth, img.naturalHeight));
     const w = Math.max(1, Math.round(img.naturalWidth*k)), h = Math.max(1, Math.round(img.naturalHeight*k));
     const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
